@@ -13,7 +13,12 @@ import (
 	"github.com/lkarlslund/shoutout/internal/config"
 )
 
-const realtimeCaptureLatencyMS = 5
+// realtimeCaptureLatencyMS sets the capture graph quantum. Shorter requests
+// force a ~5 ms quantum on the sink graph, which overruns under load (notably
+// with resampling clients) and drops audio. The transport maps capture time to
+// wall-clock time, so this adds sender delay but does not consume the receiver's
+// playout budget.
+const realtimeCaptureLatencyMS = 20
 
 // NewRealtime starts capture only after the receiver has negotiated its UDP
 // endpoint. PCM stays gated until the service verifies the receiver volume.

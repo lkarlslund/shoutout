@@ -99,6 +99,41 @@ func TestSenderReportClock(t *testing.T) {
 		t.Fatalf("invalid sender clock mapping: %x", p)
 	}
 }
+func TestMediaClockFollowsCapture(t *testing.T) {
+	const d = 10 * time.Millisecond
+	tr := &Transport{}
+	start := time.Unix(1700000000, 0)
+	step := func(at time.Duration) time.Duration {
+		tr.alignMediaClock(start.Add(at), d)
+		tr.next++
+		return tr.anchor.Sub(start)
+	}
+	if got := step(0); got != -d {
+		t.Fatalf("initial anchor %v", got)
+	}
+	// Two frames delivered together in a capture burst: the anchor follows the
+	// later-than-expected first frame, so neither is reported as already due,
+	// and the early second frame only nudges it back.
+	if got := step(30 * time.Millisecond); got != 10*time.Millisecond {
+		t.Fatalf("burst anchor %v", got)
+	}
+	if got := step(30 * time.Millisecond); got != 10*time.Millisecond-d/1000 {
+		t.Fatalf("burst decay %v", got)
+	}
+	// A 300 ms capture gap realigns instead of failing the session.
+	if got := step(360 * time.Millisecond); got != 320*time.Millisecond {
+		t.Fatalf("gap anchor %v", got)
+	}
+	if tr.stats.Realignments != 2 {
+		t.Fatalf("realignments %d", tr.stats.Realignments)
+	}
+	// Early frames pull the anchor back by at most 1 ms per second of audio.
+	before := tr.anchor
+	step(360 * time.Millisecond)
+	if moved := before.Sub(tr.anchor); moved != d/1000 {
+		t.Fatalf("decay %v", moved)
+	}
+}
 func FuzzFeedback(f *testing.F) {
 	f.Add(feedbackPacket(1))
 	f.Fuzz(func(t *testing.T, b []byte) {

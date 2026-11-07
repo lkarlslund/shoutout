@@ -25,6 +25,7 @@ type Status struct {
 	AudioFrames       uint64    `json:"audio_frames"`
 	AcknowledgedFrame int64     `json:"acknowledged_frame"`
 	Retransmits       uint64    `json:"retransmits"`
+	Realignments      uint64    `json:"clock_realignments"`
 	FeedbackReports   uint64    `json:"feedback_reports"`
 	SinkMuted         bool      `json:"sink_muted"`
 	SinkVolume        float64   `json:"sink_volume_percent"`
@@ -364,7 +365,7 @@ func (s *Service) session(ctx context.Context, c config.Config) error {
 				return errTakenOver
 			}
 			s.mu.Lock()
-			s.status = Status{RequestedDelayMS: c.TargetDelayMS, ReceiverDelayMS: stats.ReceiverDelayMS, AudioFrames: stats.Frames, AcknowledgedFrame: stats.Acknowledged, Retransmits: stats.Retransmits, FeedbackReports: stats.Feedback, SinkMuted: native.Muted, SinkVolume: native.VolumePercent(), PlaybackSeconds: ms.CurrentTime, State: "streaming", Message: "Select ShoutOut as your audio output. Receiver latency has not been measured.", Sink: audio.SinkName, Device: c.DeviceName, PlayerState: ms.PlayerState, ReceiverVolume: rs.Volume.Level, ReceiverMuted: rs.Volume.Muted, EncodedBytes: stream.Bytes.Load(), MediaRequests: stream.Requests.Load(), Subscribers: stream.Subscribers(), Peak: math.Float64frombits(stream.Peak.Load()), Updated: time.Now()}
+			s.status = Status{RequestedDelayMS: c.TargetDelayMS, ReceiverDelayMS: stats.ReceiverDelayMS, AudioFrames: stats.Frames, AcknowledgedFrame: stats.Acknowledged, Retransmits: stats.Retransmits, Realignments: stats.Realignments, FeedbackReports: stats.Feedback, SinkMuted: native.Muted, SinkVolume: native.VolumePercent(), PlaybackSeconds: ms.CurrentTime, State: "streaming", Message: "Select ShoutOut as your audio output. Receiver latency has not been measured.", Sink: audio.SinkName, Device: c.DeviceName, PlayerState: ms.PlayerState, ReceiverVolume: rs.Volume.Level, ReceiverMuted: rs.Volume.Muted, EncodedBytes: stream.Bytes.Load(), MediaRequests: stream.Requests.Load(), Subscribers: stream.Subscribers(), Peak: math.Float64frombits(stream.Peak.Load()), Updated: time.Now()}
 			s.mu.Unlock()
 			if ms.PlayerState == "IDLE" {
 				return fmt.Errorf("receiver stopped audio: %s", ms.IdleReason)

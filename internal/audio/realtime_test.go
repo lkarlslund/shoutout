@@ -102,8 +102,13 @@ func testRealtimeSyntheticAudio(t *testing.T, target int) {
 		}
 		frames++
 	}
+	// Frames leave as the encoder emits them, so the startup burst can finish
+	// before the transport has consumed any acknowledgement.
+	for deadline := time.Now().Add(time.Second); s.RealtimeStats().Feedback < 1 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if reports == 0 || s.RealtimeStats().Feedback < 1 {
-		t.Fatal("missing timing or acknowledgement exchange")
+		t.Fatalf("missing timing or acknowledgement exchange: reports=%d feedback=%d", reports, s.RealtimeStats().Feedback)
 	}
 }
 func TestOpusFrameDurations(t *testing.T) {

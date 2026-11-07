@@ -17,22 +17,26 @@ const packetPayload = 1100
 type TransportStats struct {
 	Frames, Packets, Retransmits uint64
 	Feedback                     uint64
-	Acknowledged                 int64
-	ReceiverDelayMS              int
+	// Realignments counts forward shifts of the media clock of at least 1 ms,
+	// caused by capture gaps or late encoder output.
+	Realignments    uint64
+	Acknowledged    int64
+	ReceiverDelayMS int
 }
 type sentFrame struct {
 	packets         [][]byte
 	sent, lastRetry time.Time
 }
 
-// Transport sends paced, independently encrypted Opus frames. It only accepts
-// feedback from the negotiated peer and retains a bounded acknowledgement window.
+// Transport sends independently encrypted Opus frames as soon as the encoder
+// produces them, so the capture clock paces the stream. It only accepts feedback
+// from the negotiated peer and retains a bounded acknowledgement window.
 type Transport struct {
 	conn       *net.UDPConn
 	session    StreamingSession
 	cipher     cipher.Block
 	mu         sync.Mutex
-	epoch      time.Time
+	anchor     time.Time // wall-clock time of RTP timestamp zero
 	next       uint32
 	sequence   uint16
 	octets     uint32
@@ -92,30 +96,41 @@ func audioPackets(ssrc, frame uint32, sequence *uint16, samples uint32, encrypte
 	return packets
 }
 
+// mediaClockDecay bounds how fast the media clock moves back toward earlier
+// arrivals after a late frame, in parts per thousand of elapsed media time.
+const mediaClockDecay = 1
+
+// alignMediaClock maps the end of frame t.next onto now. The anchor follows the
+// latest arrival envelope: late frames (lost capture samples, bursty delivery)
+// shift it forward at once, so every frame is reported no earlier than it was
+// sent; early frames pull it back slowly to shed latency without jumps.
+func (t *Transport) alignMediaClock(now time.Time, frameDuration time.Duration) {
+	end := time.Duration(t.next+1) * frameDuration
+	if t.anchor.IsZero() {
+		t.anchor = now.Add(-end)
+		return
+	}
+	lag := now.Sub(t.anchor.Add(end))
+	switch {
+	case lag > 0:
+		t.anchor = t.anchor.Add(lag)
+		if lag >= time.Millisecond {
+			t.stats.Realignments++
+		}
+	case lag < 0:
+		t.anchor = t.anchor.Add(max(lag, -frameDuration*mediaClockDecay/1000))
+	}
+}
+
 // SendFrame is called by one encoder reader. Receiver feedback runs concurrently.
 func (t *Transport) SendFrame(ctx context.Context, opus []byte) error {
 	if len(opus) == 0 || len(opus) > 8192 {
 		return errors.New("invalid Opus frame length")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	frameDuration := time.Duration(t.session.FrameDurationMS()) * time.Millisecond
-	t.mu.Lock()
-	if t.epoch.IsZero() {
-		t.epoch = time.Now().Add(-frameDuration)
-	}
-	due := t.epoch.Add(time.Duration(t.next+1) * frameDuration)
-	t.mu.Unlock()
-	if wait := time.Until(due); wait > 0 {
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	if time.Since(due) > 250*time.Millisecond {
-		return errors.New("audio encoder fell behind; discard stale audio")
-	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if int64(t.next)-t.stats.Acknowledged > int64(min(120, max(25, t.session.DelayMS/t.session.FrameDurationMS()+25))) {
@@ -125,6 +140,7 @@ func (t *Transport) SendFrame(ctx context.Context, opus []byte) error {
 		return errors.New("audio encryption frame counter exhausted")
 	}
 	now := time.Now()
+	t.alignMediaClock(now, frameDuration)
 	if now.Sub(t.lastReport) >= 250*time.Millisecond {
 		if err := t.sendReport(now); err != nil {
 			return err
@@ -156,7 +172,7 @@ func (t *Transport) writePacket(p []byte, retry bool) error {
 	}
 	return nil
 }
-func senderReport(ssrc uint32, now, epoch time.Time, packets, octets uint32) []byte {
+func senderReport(ssrc uint32, now, anchor time.Time, packets, octets uint32) []byte {
 	p := make([]byte, 28)
 	p[0] = 0x80
 	p[1] = 200
@@ -164,13 +180,13 @@ func senderReport(ssrc uint32, now, epoch time.Time, packets, octets uint32) []b
 	binary.BigEndian.PutUint32(p[4:8], ssrc)
 	binary.BigEndian.PutUint32(p[8:12], uint32(now.Unix()+2208988800))
 	binary.BigEndian.PutUint32(p[12:16], uint32((uint64(now.Nanosecond())<<32)/1000000000))
-	binary.BigEndian.PutUint32(p[16:20], uint32(uint64(now.Sub(epoch)/time.Second)*48000+uint64(now.Sub(epoch)%time.Second)*48000/1000000000))
+	binary.BigEndian.PutUint32(p[16:20], uint32(uint64(now.Sub(anchor)/time.Second)*48000+uint64(now.Sub(anchor)%time.Second)*48000/1000000000))
 	binary.BigEndian.PutUint32(p[20:24], packets)
 	binary.BigEndian.PutUint32(p[24:28], octets)
 	return p
 }
 func (t *Transport) sendReport(now time.Time) error {
-	p := senderReport(t.session.SenderSSRC, now, t.epoch, uint32(t.stats.Packets), t.octets)
+	p := senderReport(t.session.SenderSSRC, now, t.anchor, uint32(t.stats.Packets), t.octets)
 	if err := t.conn.SetWriteDeadline(now.Add(100 * time.Millisecond)); err != nil {
 		return err
 	}
