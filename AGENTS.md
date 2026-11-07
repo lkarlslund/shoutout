@@ -7,5 +7,5 @@
 - Distinguish planned behavior from implemented and hardware-tested behavior.
 - Keep research local and untracked; never force-add it.
 
-- Hardware testing: receiver volume MUST NEVER exceed 5% (0.05) during agent-run speaker tests. Start muted at 1%, verify reported volume before non-silent testing, and retain appropriate test-signal attenuation. This is a testing restriction, NOT a product volume limit; the user can configure the full receiver range.
+- Hardware testing: agent-run speaker tests keep receiver volume at or below 5% (0.05) by default, starting muted at 1%. A higher receiver or system volume is allowed when the user explicitly approves it for that test. In every case, verify the reported volume before non-silent playback, keep test signals attenuated, and restore the user's configured volumes afterwards. This is a testing restriction, NOT a product volume limit; the user can configure the full receiver range.
 - Use native KDE device volume/mute and native KDE settings. Do not provide a web settings interface. Internal audio transport must not appear as a normal application in KDE's mixer.
