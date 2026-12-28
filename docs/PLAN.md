@@ -23,7 +23,9 @@ Cast Streaming negotiates the built-in audio-only receiver, stereo 48 kHz Opus, 
 
 AAC live delivery uses a sliding six-segment playlist, bounded retained files, tokenized URLs and prompt segment publication. Continuous MP3 remains selectable. Capture requests 5 ms batches for Cast Streaming and 40 ms for HTTP delivery. Cast Streaming feeds float PCM through a streaming WAV header with 5 ms demux packets and 5, 10 or 20 ms Opus frames selected from the receiver target; the MP3 queue is bounded internally. Live segment duration remains adjustable.
 
-A background discovery worker maintains expiring device records and publishes snapshots over a persistent private socket subscription. The KCM updates its destination list without replacing unsaved settings; reconnects use the same discovery cache.
+A background discovery worker maintains expiring device records and publishes snapshots over a persistent private socket subscription. The KCM updates its destination list without replacing unsaved settings; reconnects use the same discovery cache. Service queries follow the mDNS continuous-query rules: doubling intervals up to an hour, known-answer suppression and targeted refreshes near record expiry.
+
+After a configurable period without captured audio the service stops the receiver application, disconnects and enters standby. A local-only monitor capture detects renewed audio and starts a new session.
 
 The KCM page configures destination discovery/manual `address:port`, full-range receiver volume scale, encoding, bitrate, segment duration, presets and enablement. It shows connection status and native mute/volume. Volume scale applies live; no-op and inactive transport settings do not reconnect. Active transport changes restart the session. Numeric inputs and sliders stay synchronized. Settings travel through a mode-0600 Unix socket. There is no web settings UI.
 

@@ -155,3 +155,21 @@ address validation, defaults and reset with a fake backend. Native smoke checks
 exercise both hosts with the running service without applying changes. The
 Qt-only build and Go race/vet checks pass. GNOME and Omarchy sessions are not yet
 hardware-tested. No speaker playback changes are required to test this UI.
+
+
+## Discovery backoff and silence standby
+
+This replaces the ten-second probing and 45-second record limit described under
+"Background discovery and live settings". Service queries double from one second
+to one hour, list known devices, and refresh records from 80% of their TTL.
+Read-only queries on the development network showed four advertised receivers
+and groups replying to a plain query, none when listed as known answers, and
+all answering direct record queries. Synthetic tests cover the query
+schedule, suppression, refresh attempts, looped-back queries and goodbyes. A
+long-running daemon has not yet been observed with the new schedule.
+
+Session tests use a simulated receiver and desktop audio: sound holds the
+session beyond the timeout, silence stops the receiver application, renewed
+sound reconnects, a muted receiver is unmuted on release, and a changed timeout
+takes effect in standby. Standby and wake-up have not been tested on a physical
+receiver, and the amount of audio lost on wake-up has not been measured.
