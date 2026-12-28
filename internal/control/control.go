@@ -132,6 +132,7 @@ func watchDevices(ctx context.Context, s *service.Service, conn net.Conn) {
 	conn.SetDeadline(time.Time{})
 	updates, unsubscribe := s.Discovery.Subscribe()
 	defer unsubscribe()
+	s.Discovery.Refresh()
 	closed := make(chan struct{})
 	go func() { var b [1]byte; conn.Read(b[:]); close(closed) }()
 	for {

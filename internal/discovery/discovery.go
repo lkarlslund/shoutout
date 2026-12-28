@@ -22,30 +22,46 @@ type Device struct {
 	Port  int    `json:"port"`
 }
 
+// interfaceCheckSeconds is how often continuous discovery looks for network changes.
+const interfaceCheckSeconds = 10
+
 type records struct {
-	mu      sync.Mutex
-	txt     map[string]map[string]string
-	srv     map[string]dnsmessage.SRVResource
-	ips     map[string]string
-	expires map[string]time.Time
+	mu        sync.Mutex
+	txt       map[string]map[string]string
+	srv       map[string]dnsmessage.SRVResource
+	ips       map[string]string
+	lifetimes map[recordKey]lifetime
+}
+
+func newRecords() *records {
+	return &records{txt: map[string]map[string]string{}, srv: map[string]dnsmessage.SRVResource{}, ips: map[string]string{}}
 }
 
 func (r *records) ingest(data []byte) {
 	var m dnsmessage.Message
-	if m.Unpack(data) != nil {
+	// Queries, including our own looped back, carry known answers with reduced
+	// TTLs. Only responses describe the current state of a device.
+	if m.Unpack(data) != nil || !m.Header.Response {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.lifetimes == nil {
+		r.lifetimes = make(map[recordKey]lifetime)
+	}
+	now := time.Now()
 	all := append(append(m.Answers, m.Authorities...), m.Additionals...)
 	for _, a := range all {
 		name := strings.ToLower(a.Header.Name.String())
-		if r.expires == nil {
-			r.expires = make(map[string]time.Time)
-		}
-		ttl := min(time.Duration(a.Header.TTL)*time.Second, 45*time.Second)
-		r.expires[fmt.Sprintf("%d:%s", a.Header.Type, name)] = time.Now().Add(ttl)
+		life := newLifetime(a.Header.Name, min(time.Duration(a.Header.TTL)*time.Second, maxRecordTTL), now)
+		key := recordKey{kind: a.Header.Type, name: name}
 		switch b := a.Body.(type) {
+		case *dnsmessage.PTRResource:
+			if name != castService.String() {
+				continue
+			}
+			key.target = strings.ToLower(b.PTR.String())
+			life.target = b.PTR
 		case *dnsmessage.TXTResource:
 			p := map[string]string{}
 			for _, v := range b.TXT {
@@ -59,13 +75,16 @@ func (r *records) ingest(data []byte) {
 			r.srv[name] = *b
 		case *dnsmessage.AResource:
 			r.ips[name] = net.IP(b.A[:]).String()
+		default:
+			continue
 		}
+		r.lifetimes[key] = life
 	}
 }
 
 // Discover uses IPv4 mDNS directly and does not require a system discovery daemon.
 func Discover(ctx context.Context) ([]Device, error) {
-	return discover(ctx, "", nil, nil)
+	return discover(ctx, "", newRecords(), nil)
 }
 
 // Find returns as soon as all address records for the selected receiver arrive.
@@ -73,7 +92,7 @@ func Find(ctx context.Context, id string) (Device, error) {
 	if id == "" {
 		return Device{}, errors.New("receiver ID is empty")
 	}
-	devices, err := discover(ctx, id, nil, nil)
+	devices, err := discover(ctx, id, newRecords(), nil)
 	if err != nil {
 		return Device{}, err
 	}
@@ -88,27 +107,50 @@ func Find(ctx context.Context, id string) (Device, error) {
 	return Device{}, errors.New("selected receiver not found")
 }
 
-func discover(ctx context.Context, id string, publish func([]Device), r *records) ([]Device, error) {
-	interfaces, err := net.Interfaces()
+// multicastInterfaces returns interfaces able to carry IPv4 discovery, and a
+// fingerprint that changes when sockets must be reopened to follow them.
+func multicastInterfaces() ([]net.Interface, string, error) {
+	all, err := net.Interfaces()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if r == nil {
-		r = &records{txt: map[string]map[string]string{}, srv: map[string]dnsmessage.SRVResource{}, ips: map[string]string{}}
+	var usable []net.Interface
+	var fingerprint strings.Builder
+	for _, iface := range all {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagMulticast == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addresses, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		found := false
+		for _, address := range addresses {
+			if n, ok := address.(*net.IPNet); ok && n.IP.To4() != nil {
+				found = true
+				fmt.Fprintf(&fingerprint, "%d %s %s\n", iface.Index, iface.Name, n)
+			}
+		}
+		if found {
+			usable = append(usable, iface)
+		}
 	}
-	name, _ := dnsmessage.NewName("_googlecast._tcp.local.")
-	query, err := (&dnsmessage.Message{Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET}}}).Pack()
+	return usable, fingerprint.String(), nil
+}
+
+// discover runs until the context ends or the receiver id is resolved. With a
+// browser it also publishes changes, and returns early to follow interface changes.
+func discover(ctx context.Context, id string, r *records, browser *Browser) ([]Device, error) {
+	interfaces, fingerprint, err := multicastInterfaces()
 	if err != nil {
 		return nil, err
 	}
 	group := &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
 	updated := make(chan struct{}, 1)
+	failed := make(chan error, 1)
 	var wg sync.WaitGroup
 	var connections []*net.UDPConn
 	for _, iface := range interfaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagMulticast == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
 		conn, err := net.ListenMulticastUDP("udp4", &iface, group)
 		if err != nil {
 			continue
@@ -130,6 +172,10 @@ func discover(ctx context.Context, id string, publish func([]Device), r *records
 			for {
 				n, _, err := conn.ReadFromUDP(b)
 				if err != nil {
+					select {
+					case failed <- err:
+					default:
+					}
 					return
 				}
 				r.ingest(b[:n])
@@ -149,21 +195,38 @@ func discover(ctx context.Context, id string, publish func([]Device), r *records
 		}
 		wg.Wait()
 	}()
+	var browse schedule
+	send := func() error {
+		now := time.Now()
+		packets, err := r.queries(now, browse.due(now))
+		if err != nil {
+			return err
+		}
+		for _, packet := range packets {
+			for _, c := range connections {
+				_, _ = c.WriteToUDP(packet, group)
+			}
+		}
+		return nil
+	}
+	if err := send(); err != nil {
+		return nil, err
+	}
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
-	for _, c := range connections {
-		_, _ = c.WriteToUDP(query, group)
-	}
 	ticks := 0
-loop:
 	for {
 		select {
 		case <-ctx.Done():
-			break loop
+			return r.devices(), nil
+		case err := <-failed:
+			if browser != nil {
+				return nil, fmt.Errorf("receive discovery replies: %w", err)
+			}
 		case <-updated:
-			if publish != nil {
+			if browser != nil {
 				r.expire(time.Now())
-				publish(r.devices())
+				browser.publish(r.devices())
 			}
 			if id != "" {
 				for _, d := range r.devices() {
@@ -173,20 +236,24 @@ loop:
 				}
 			}
 		case <-timer.C:
-			if publish != nil {
+			if browser != nil {
 				r.expire(time.Now())
-				publish(r.devices())
+				browser.publish(r.devices())
+				if browser.refresh.Swap(false) {
+					browse.restart()
+				}
+				ticks++
+				if ticks%interfaceCheckSeconds == 0 {
+					if _, current, err := multicastInterfaces(); err == nil && current != fingerprint {
+						return nil, nil
+					}
+				}
 			}
-			ticks++
-			if publish != nil && ticks%10 != 0 {
-				continue
-			}
-			for _, c := range connections {
-				_, _ = c.WriteToUDP(query, group)
+			if err := send(); err != nil {
+				return nil, err
 			}
 		}
 	}
-	return r.devices(), nil
 }
 
 func (r *records) devices() []Device {
@@ -194,7 +261,7 @@ func (r *records) devices() []Device {
 	defer r.mu.Unlock()
 	var devices []Device
 	for instance, srv := range r.srv {
-		if !strings.HasSuffix(instance, "._googlecast._tcp.local.") {
+		if !isCastInstance(instance) {
 			continue
 		}
 		p := r.txt[instance]
@@ -211,19 +278,28 @@ func (r *records) devices() []Device {
 func (r *records) expire(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for key, until := range r.expires {
-		if now.Before(until) {
+	for key, life := range r.lifetimes {
+		if now.Before(life.expires()) {
 			continue
 		}
-		kind, name, _ := strings.Cut(key, ":")
-		switch kind {
-		case "16":
-			delete(r.txt, name)
-		case "33":
-			delete(r.srv, name)
-		case "1":
-			delete(r.ips, name)
+		// Withdrawing the service entry is a goodbye for the whole device.
+		if key.kind == dnsmessage.TypePTR && life.ttl == 0 {
+			r.remove(recordKey{kind: dnsmessage.TypeTXT, name: key.target})
+			r.remove(recordKey{kind: dnsmessage.TypeSRV, name: key.target})
 		}
-		delete(r.expires, key)
+		r.remove(key)
 	}
+}
+
+// remove requires r.mu.
+func (r *records) remove(key recordKey) {
+	switch key.kind {
+	case dnsmessage.TypeTXT:
+		delete(r.txt, key.name)
+	case dnsmessage.TypeSRV:
+		delete(r.srv, key.name)
+	case dnsmessage.TypeA:
+		delete(r.ips, key.name)
+	}
+	delete(r.lifetimes, key)
 }

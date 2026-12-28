@@ -14,7 +14,7 @@ func TestRecordsAcrossPackets(t *testing.T) {
 		{{Header: dnsmessage.ResourceHeader{Name: instance, Type: dnsmessage.TypeSRV, Class: dnsmessage.ClassINET}, Body: &dnsmessage.SRVResource{Port: 8009, Target: host}}, {Header: dnsmessage.ResourceHeader{Name: host, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}}}},
 	}
 	for _, answers := range packets {
-		b, err := (&dnsmessage.Message{Answers: answers}).Pack()
+		b, err := (&dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Answers: answers}).Pack()
 		if err != nil {
 			t.Fatal(err)
 		}

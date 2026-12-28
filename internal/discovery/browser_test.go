@@ -61,7 +61,7 @@ func TestDiscoveryExpiryAndRefresh(t *testing.T) {
 			{Header: dnsmessage.ResourceHeader{Name: instance, Type: dnsmessage.TypeSRV, Class: dnsmessage.ClassINET, TTL: ttl}, Body: &dnsmessage.SRVResource{Target: host, Port: 8009}},
 			{Header: dnsmessage.ResourceHeader{Name: host, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: ttl}, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}}},
 		}
-		data, err := (&dnsmessage.Message{Answers: resources}).Pack()
+		data, err := (&dnsmessage.Message{Header: dnsmessage.Header{Response: true}, Answers: resources}).Pack()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -69,11 +69,11 @@ func TestDiscoveryExpiryAndRefresh(t *testing.T) {
 	}
 	r.ingest(packet(120))
 	now := time.Now()
-	r.expire(now.Add(44 * time.Second))
+	r.expire(now.Add(119 * time.Second))
 	if len(r.devices()) != 1 {
-		t.Fatal("expired before silence deadline")
+		t.Fatal("expired before its advertised TTL")
 	}
-	r.expire(now.Add(46 * time.Second))
+	r.expire(now.Add(121 * time.Second))
 	if len(r.devices()) != 0 {
 		t.Fatal("silent device retained")
 	}

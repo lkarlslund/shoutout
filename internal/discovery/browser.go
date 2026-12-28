@@ -4,9 +4,8 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"golang.org/x/net/dns/dnsmessage"
 )
 
 // Browser owns the live device list and publishes snapshots to subscribers.
@@ -15,7 +14,12 @@ type Browser struct {
 	mu          sync.Mutex
 	devices     []Device
 	subscribers map[chan []Device]struct{}
+	refresh     atomic.Bool
 }
+
+// Refresh starts a new query series soon, for a user looking at the list. It
+// must not be called periodically: continuous discovery backs off by design.
+func (b *Browser) Refresh() { b.refresh.Store(true) }
 
 func (b *Browser) Snapshot() []Device {
 	b.mu.Lock()
@@ -51,15 +55,12 @@ func (b *Browser) publish(devices []Device) {
 	}
 }
 
-// Run listens continuously, queries every ten seconds, and expires silent
-// records after at most 45 seconds. Reopen sockets periodically for NIC changes.
+// Run listens continuously. Queries back off, records are refreshed shortly
+// before they expire, and sockets reopen when network interfaces change.
 func (b *Browser) Run(ctx context.Context) {
-	r := &records{txt: map[string]map[string]string{}, srv: map[string]dnsmessage.SRVResource{}, ips: map[string]string{}}
+	r := newRecords()
 	for ctx.Err() == nil {
-		scan, cancel := context.WithTimeout(ctx, time.Minute)
-		_, err := discover(scan, "", b.publish, r)
-		cancel()
-		if err != nil {
+		if _, err := discover(ctx, "", r, b); err != nil {
 			b.publish(nil)
 			timer := time.NewTimer(3 * time.Second)
 			select {
