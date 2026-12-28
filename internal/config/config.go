@@ -12,7 +12,13 @@ import (
 // MaxReceiverVolume is the receiver protocol range. Agent hardware tests stay at or below 0.05.
 const MaxReceiverVolume = 1.0
 
+// MaxIdleTimeoutSeconds is the longest configurable silence before disconnecting.
+const MaxIdleTimeoutSeconds = 3600
+
 type Config struct {
+	// IdleTimeoutSeconds releases the receiver after this much silence; 0 never does.
+	IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+
 	TargetDelayMS  int     `json:"target_delay_ms"`
 	Codec          string  `json:"codec"`
 	SegmentMS      int     `json:"segment_ms"`
@@ -29,7 +35,7 @@ type Config struct {
 }
 
 func Default() Config {
-	return Config{TargetDelayMS: 100, Codec: "cast-opus", SegmentMS: 500, Enabled: true, Version: 1, Port: 8009, ReceiverVolume: 0.01, Preset: "balanced", Bitrate: 192, MediaPort: 17833}
+	return Config{IdleTimeoutSeconds: 300, TargetDelayMS: 100, Codec: "cast-opus", SegmentMS: 500, Enabled: true, Version: 1, Port: 8009, ReceiverVolume: 0.01, Preset: "balanced", Bitrate: 192, MediaPort: 17833}
 }
 
 func (c Config) Validate() error {
@@ -41,6 +47,9 @@ func (c Config) Validate() error {
 	}
 	if c.SegmentMS < 250 || c.SegmentMS > 2000 {
 		return errors.New("live segment length must be between 250 and 2000 ms")
+	}
+	if c.IdleTimeoutSeconds < 0 || c.IdleTimeoutSeconds > MaxIdleTimeoutSeconds {
+		return errors.New("idle timeout must be between 0 (never) and 3600 seconds")
 	}
 	if c.Version != 1 {
 		return errors.New("unsupported configuration version")

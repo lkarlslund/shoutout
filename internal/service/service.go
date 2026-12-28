@@ -18,6 +18,7 @@ import (
 )
 
 var errTakenOver = errors.New("another controller took over; save settings to reconnect")
+var errSilent = errors.New("no desktop audio")
 
 type Status struct {
 	RequestedDelayMS  int       `json:"requested_delay_ms"`
@@ -53,6 +54,8 @@ type Service struct {
 	changed       chan struct{}
 	liveChanged   chan struct{}
 	sessionCancel context.CancelFunc
+	// lastAudio survives reconnections and is used only by the Run goroutine.
+	lastAudio time.Time
 }
 
 func New(c config.Config, path string) *Service {
@@ -70,7 +73,8 @@ func (s *Service) Update(c config.Config) error {
 		return err
 	}
 
-	restart := s.config.RestartRequired(c) || (s.status.State == "idle" && c.Enabled && (c.Host != "" || c.DeviceID != ""))
+	// Standby holds no session, so it simply re-evaluates any new settings.
+	restart := s.config.RestartRequired(c) || s.status.State == "standby" || (s.status.State == "idle" && c.Enabled && (c.Host != "" || c.DeviceID != ""))
 	s.config = c
 	if restart {
 		s.status.State = "reconfiguring"
@@ -107,6 +111,7 @@ func (s *Service) state(state, message string) {
 }
 func (s *Service) Run(ctx context.Context) error {
 	var sink *audio.Sink
+	s.lastAudio = time.Now()
 
 	for {
 		if ctx.Err() != nil {
@@ -140,12 +145,34 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 			continue
 		}
+		if s.silent(c) {
+			s.state("standby", "No desktop audio. The receiver is free; streaming resumes when audio plays.")
+			err := audio.WaitForAudio(sessionCtx)
+			cancel()
+			if err == nil {
+				s.lastAudio = time.Now()
+				continue
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(err, context.Canceled) {
+				continue
+			}
+			// The audio server may be restarting. Stay disconnected meanwhile.
+			slog.Warn("standby", "error", err)
+			if !s.wait(ctx, 3*time.Second) {
+				return nil
+			}
+			sink = nil
+			continue
+		}
 		err := s.session(sessionCtx, c)
 		cancel()
 		if ctx.Err() != nil {
 			return nil
 		}
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, errSilent) {
 			continue
 		}
 		if errors.Is(err, errTakenOver) {
@@ -164,6 +191,11 @@ func (s *Service) Run(ctx context.Context) error {
 		// Reconcile without resetting desktop routing or volume.
 		sink = nil
 	}
+}
+
+// silent reports whether the configured period has passed without desktop audio.
+func (s *Service) silent(c config.Config) bool {
+	return c.IdleTimeoutSeconds > 0 && time.Since(s.lastAudio) >= time.Duration(c.IdleTimeoutSeconds)*time.Second
 }
 func (s *Service) wait(ctx context.Context, d time.Duration) bool {
 	var timer <-chan time.Time
@@ -219,6 +251,7 @@ func (s *Service) session(ctx context.Context, c config.Config) error {
 	}
 	mark("receiver launch")
 	ownedSession := true
+	unmuteOnRelease := false
 	defer func() {
 		if !ownedSession {
 			return
@@ -227,6 +260,12 @@ func (s *Service) session(ctx context.Context, c config.Config) error {
 		defer cancel()
 		if err := client.Stop(cleanup, app); err != nil {
 			slog.Debug("stop owned session", "error", err)
+			return
+		}
+		if unmuteOnRelease {
+			if err := client.SetVolume(cleanup, c.ReceiverVolume, false); err != nil {
+				slog.Warn("unmute released receiver", "error", err)
+			}
 		}
 	}()
 	if err = client.SetVolume(ctx, c.ReceiverVolume, true); err != nil {
@@ -314,6 +353,14 @@ func (s *Service) session(ctx context.Context, c config.Config) error {
 			}
 			native = next
 		case <-ticker.C:
+			if stream.Heard.Swap(false) {
+				s.lastAudio = time.Now()
+			} else if s.silent(c) {
+				// Desktop mute is mirrored to the receiver. Do not leave the
+				// speaker muted for whoever uses it next.
+				unmuteOnRelease = native.Muted
+				return errSilent
+			}
 			rs, err := client.Status(ctx)
 			if err != nil {
 				return err

@@ -90,6 +90,17 @@ public:
     for (int rate : {128, 192, 256, 320})
       bitrate->addItem(QString::number(rate) + tr(" kbps"), rate);
     form->addRow(tr("Encoding bitrate:"), bitrate);
+    idle = new QSpinBox(this);
+    idle->setObjectName("idleTimeout");
+    idle->setRange(0, 3600);
+    idle->setSingleStep(30);
+    idle->setSuffix(tr(" s"));
+    idle->setSpecialValueText(tr("Never"));
+    idle->setToolTip(
+        tr("Disconnects from the receiver after this much silence, so others "
+           "can use it. Streaming resumes when audio plays; the first moment "
+           "of sound is lost while reconnecting."));
+    form->addRow(tr("Disconnect after silence:"), idle);
     layout->addLayout(form);
     auto note =
         new QLabel(tr("The volume scale is configurable from 0–100%. Lower it "
@@ -126,7 +137,7 @@ public:
     });
     connect(scale, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
             [this] { markAsChanged(); });
-    for (auto spin : {segment, delay})
+    for (auto spin : {segment, delay, idle})
       connect(spin, qOverload<int>(&QSpinBox::valueChanged), this,
               [this] { markAsChanged(); });
     connect(enabled, &QCheckBox::toggled, this, [this] { markAsChanged(); });
@@ -224,6 +235,7 @@ public:
     config["codec"] = codec->currentData().toString();
     config["target_delay_ms"] = delay->value();
     config["segment_ms"] = segment->value();
+    config["idle_timeout_seconds"] = idle->value();
     auto address = host->text().trimmed();
     int separator = address.lastIndexOf(':');
     bool validPort = false;
@@ -260,6 +272,7 @@ public:
     bitrate->setCurrentIndex(1);
     segment->setValue(500);
     delay->setValue(100);
+    idle->setValue(300);
     loading = false;
     enabled->setChecked(true);
     markAsChanged();
@@ -310,7 +323,7 @@ private:
   QJsonObject config;
   QComboBox *devices, *preset, *bitrate, *codec;
   QLineEdit *host;
-  QSpinBox *segment, *delay;
+  QSpinBox *segment, *delay, *idle;
   QLocalSocket *deviceSocket;
   QJsonArray liveDevices;
   QDoubleSpinBox *scale;
@@ -359,6 +372,7 @@ private:
     codec->setCurrentIndex(codec->findData(config["codec"].toString()));
     segment->setValue(config["segment_ms"].toInt(500));
     delay->setValue(config["target_delay_ms"].toInt(400));
+    idle->setValue(config["idle_timeout_seconds"].toInt(0));
     segment->parentWidget()->setEnabled(codec->currentData() == "aac-hls");
     delay->parentWidget()->setEnabled(codec->currentData() == "cast-opus");
     host->setText(

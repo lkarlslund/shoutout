@@ -107,3 +107,29 @@ func TestLegacyPresetKeepsPlaybackSettings(t *testing.T) {
 		t.Fatalf("migration changed playback: %+v", got)
 	}
 }
+
+func TestIdleTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		seconds int
+		valid   bool
+	}{{-1, false}, {0, true}, {1, true}, {3600, true}, {3601, false}} {
+		c := Default()
+		c.IdleTimeoutSeconds = tc.seconds
+		if (c.Validate() == nil) != tc.valid {
+			t.Errorf("idle timeout %d validation", tc.seconds)
+		}
+		if Default().RestartRequired(c) {
+			t.Error("idle timeout change interrupts playback")
+		}
+	}
+	// Existing configurations gain the default; an explicit zero is preserved.
+	path := filepath.Join(t.TempDir(), "config.json")
+	for content, want := range map[string]int{`{"version":1}`: 300, `{"version":1,"idle_timeout_seconds":0}`: 0} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if c, err := Load(path); err != nil || c.IdleTimeoutSeconds != want {
+			t.Errorf("%s: timeout %d, %v", content, c.IdleTimeoutSeconds, err)
+		}
+	}
+}

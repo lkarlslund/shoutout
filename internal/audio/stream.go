@@ -48,6 +48,8 @@ type Stream struct {
 	Requests         atomic.Uint64
 	Peak             atomic.Uint64
 	closed           bool
+	// Heard is set when captured desktop audio is not silent. The reader clears it.
+	Heard atomic.Bool
 }
 
 func NewStream(parent context.Context, c config.Config, localIP, receiverIP string) (*Stream, error) {
@@ -177,7 +179,7 @@ func NewStream(parent context.Context, c config.Config, localIP, receiverIP stri
 		})
 	}
 	s.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second}
-	s.capture = exec.CommandContext(ctx, "parec", "--device="+SinkName+".monitor", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec="+strconv.Itoa(captureLatencyMS), "--property=application.name=ShoutOut", "--property=node.dont-reconnect=true", "--property=node.virtual=true", "--property=media.role=filter")
+	s.capture = captureCommand(ctx, captureLatencyMS)
 	captured, err := s.capture.StdoutPipe()
 	if err != nil {
 		listener.Close()
@@ -291,6 +293,9 @@ func (s *Stream) process(in io.Reader, out io.Writer) error {
 		n, err := io.ReadFull(in, buf)
 		if err != nil {
 			return err
+		}
+		if audible(buf[:n]) {
+			s.Heard.Store(true)
 		}
 		factor := 0.0
 		if s.Allowed.Load() {
